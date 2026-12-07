@@ -438,14 +438,20 @@ func (c *Client) RequestHistorySyncOnDemand(ctx context.Context, lastKnown types
 	}
 
 	msg := cli.BuildHistorySyncRequest(&lastKnown, count)
-	resp, err := cli.SendMessage(ctx, ownID, msg, whatsmeow.SendRequestExtra{Peer: true})
+	id := cli.GenerateMessageID()
+	notePeerSend(id, msg, "RequestHistorySyncOnDemand")
+	resp, err := cli.SendMessage(ctx, ownID, msg, whatsmeow.SendRequestExtra{Peer: true, ID: id})
 	if err != nil {
+		forgetPeerSend(id)
 		return "", err
 	}
 	return resp.ID, nil
 }
 
 func (c *Client) RequestAppStateRecovery(ctx context.Context, name string) (types.MessageID, error) {
+	if !AppStateRecoveryFromPhone() {
+		return "", ErrAppStateRecoveryFromPhoneOff
+	}
 	c.mu.Lock()
 	cli := c.client
 	c.mu.Unlock()
@@ -457,8 +463,19 @@ func (c *Client) RequestAppStateRecovery(ctx context.Context, name string) (type
 		return "", fmt.Errorf("app state collection name is required")
 	}
 
-	resp, err := cli.SendPeerMessage(ctx, whatsmeow.BuildAppStateRecoveryRequest(appstate.WAPatchName(name)))
+	ownID := types.JID{}
+	if cli.Store != nil && cli.Store.ID != nil {
+		ownID = cli.Store.ID.ToNonAD()
+	}
+	if ownID.IsEmpty() {
+		return "", fmt.Errorf("not authenticated; run `wacli auth`")
+	}
+	msg := whatsmeow.BuildAppStateRecoveryRequest(appstate.WAPatchName(name))
+	id := cli.GenerateMessageID()
+	notePeerSend(id, msg, "RequestAppStateRecovery/"+name)
+	resp, err := cli.SendMessage(ctx, ownID, msg, whatsmeow.SendRequestExtra{Peer: true, ID: id})
 	if err != nil {
+		forgetPeerSend(id)
 		return "", err
 	}
 	return resp.ID, nil

@@ -49,7 +49,7 @@ func (a *App) handleAppStateSyncError(ctx context.Context, evt *events.AppStateS
 	a.appStateRecoveryWorkers.Go(func() {
 		a.emitWarning(code,
 			fmt.Sprintf("warning: app state %s %s; attempting full sync", name, reason),
-			map[string]any{"name": name})
+			map[string]any{"name": name, "collection": name})
 		a.recoverAppStateCollection(ctx, name, recoveries, appStateRecoveryStepTimeout)
 	})
 }
@@ -88,7 +88,7 @@ func (a *App) recoverAppStateCollection(ctx context.Context, name string, recove
 			a.warnAppStateRecovery(name, err)
 			return
 		}
-		a.emitOrPrint("app_state_full_sync_completed", map[string]any{"name": name},
+		a.emitOrPrint("app_state_full_sync_completed", map[string]any{"name": name, "collection": name},
 			"\rApp state %s resolved via full sync\n", name)
 		return
 	}
@@ -97,14 +97,14 @@ func (a *App) recoverAppStateCollection(ctx context.Context, name string, recove
 	}
 	a.emitWarning("app_state_full_sync_failed",
 		fmt.Sprintf("warning: app state %s full sync failed: %v; requesting recovery snapshot", name, fetchErr),
-		map[string]any{"name": name, "error": fetchErr.Error()})
+		map[string]any{"name": name, "collection": name, "error": fetchErr.Error()})
 
 	// A full-fetch timeout must not consume the primary recovery budget.
 	recoveryCtx, cancelRecovery := context.WithTimeout(ctx, timeout)
 	defer cancelRecovery()
 	err = a.recoverMismatchingAppState(recoveryCtx, collection, generation, tracker, func(id types.MessageID) {
 		if a.eventsEnabled() {
-			a.emitEvent("app_state_recovery_requested", map[string]any{"name": name, "id": string(id)})
+			a.emitEvent("app_state_recovery_requested", map[string]any{"name": name, "collection": name, "id": string(id)})
 		} else {
 			fmt.Fprintf(os.Stderr, "\rRequested app state %s recovery (id %s)\n", name, id)
 		}
@@ -117,7 +117,16 @@ func (a *App) recoverAppStateCollection(ctx context.Context, name string, recove
 func (a *App) warnAppStateRecovery(name string, err error) {
 	a.emitWarning("app_state_recovery_failed",
 		fmt.Sprintf("warning: app state %s recovery failed: %v", name, err),
-		map[string]any{"name": name, "error": err.Error()})
+		map[string]any{"name": name, "collection": name, "error": err.Error()})
+}
+
+// skipAppStateRecovery reports that an app state recovery request to the
+// phone was not sent because WACLI_APPSTATE_RECOVERY_FROM_PHONE is off. reason
+// names the path that would have sent it.
+func (a *App) skipAppStateRecovery(name, reason string) {
+	a.emitWarning("app_state_recovery_skipped",
+		fmt.Sprintf("warning: app state %s: not asking the phone for a recovery snapshot (%s); WACLI_APPSTATE_RECOVERY_FROM_PHONE is off", name, reason),
+		map[string]any{"name": name, "collection": name, "reason": reason})
 }
 
 func (a *App) syncAppStateDeltas(ctx context.Context, recoveries *sync.Map) {
@@ -175,7 +184,7 @@ func (a *App) syncAppStateDeltas(ctx context.Context, recoveries *sync.Map) {
 			}
 			a.emitWarning("app_state_sync_failed",
 				fmt.Sprintf("warning: failed to sync WhatsApp app state %s: %v", name, err),
-				map[string]any{"name": string(name), "error": err.Error()})
+				map[string]any{"name": string(name), "collection": string(name), "error": err.Error()})
 		}
 	}
 }

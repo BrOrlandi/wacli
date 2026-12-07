@@ -389,7 +389,7 @@ func (a *App) degradedAppStateReplay(ctx context.Context, collection appstate.WA
 	}
 	a.emitWarning("app_state_degraded_replay",
 		fmt.Sprintf("app state %s: full sync is known not to verify on this account; proceeding after an incremental sync and keeping the durable replay debt", collection),
-		map[string]any{"name": string(collection), "generation": markerGeneration})
+		map[string]any{"name": string(collection), "collection": string(collection), "generation": markerGeneration})
 	a.requestBackgroundAppStateRecovery(ctx, collection, markerGeneration)
 	// Clear only this attempt's own write-ahead marker; see the function
 	// comment for why older intents must survive an empty incremental delta.
@@ -405,6 +405,10 @@ func (a *App) degradedAppStateReplay(ctx context.Context, collection appstate.WA
 // state. The capture persists it in order and clears only covered replay debt.
 func (a *App) requestBackgroundAppStateRecovery(ctx context.Context, collection appstate.WAPatchName, markerGeneration int64) {
 	name := string(collection)
+	if !wa.AppStateRecoveryFromPhone() {
+		a.skipAppStateRecovery(name, "background")
+		return
+	}
 	now := time.Now()
 	a.appStateDegradedMu.Lock()
 	if last, ok := a.appStateRecoveryRequested[name]; ok && now.Sub(last) < backgroundAppStateRecoveryInterval {
@@ -427,7 +431,7 @@ func (a *App) requestBackgroundAppStateRecovery(ctx context.Context, collection 
 	a.adoptLateAppStateRecovery(collection, markerGeneration, capture)
 	a.emitWarning("app_state_recovery_requested_background",
 		fmt.Sprintf("app state %s: requested recovery snapshot from the primary in the background (id %s)", name, requestID),
-		map[string]any{"name": name, "id": string(requestID), "generation": markerGeneration})
+		map[string]any{"name": name, "collection": name, "id": string(requestID), "generation": markerGeneration})
 }
 
 func (a *App) recoverMismatchingAppState(ctx context.Context, collection appstate.WAPatchName, markerGeneration int64, tracker *appStatePersistenceTracker, onRequested func(types.MessageID)) error {
@@ -537,6 +541,11 @@ func (c *appStateRecoveryCapture) stop() {
 // was sent, the still-registered capture is returned so the caller can hand it
 // to a background continuation instead of dropping a late answer.
 func (a *App) waitForPrimaryAppStateRecovery(ctx context.Context, collection appstate.WAPatchName, onRequested func(types.MessageID)) ([]any, *appStateRecoveryCapture, error) {
+	if !wa.AppStateRecoveryFromPhone() {
+		// Fail fast: nothing was asked, so there is no answer to wait for.
+		a.skipAppStateRecovery(string(collection), "wait_for_primary")
+		return nil, nil, fmt.Errorf("app state %s: %w", collection, wa.ErrAppStateRecoveryFromPhoneOff)
+	}
 	capture := a.newAppStateRecoveryCapture(collection)
 	requestID, err := a.wa.RequestAppStateRecovery(ctx, string(collection))
 	if err != nil {
@@ -643,7 +652,7 @@ func (a *App) runLateAppStateRecovery(collection appstate.WAPatchName, cont *lat
 	}
 	a.emitWarning("app_state_recovery_completed_late",
 		fmt.Sprintf("App state %s recovered late from primary", collection),
-		map[string]any{"name": string(collection), "generation": cont.generation})
+		map[string]any{"name": string(collection), "collection": string(collection), "generation": cont.generation})
 }
 
 func (a *App) finishLateAppStateRecovery(collection appstate.WAPatchName, cont *lateAppStateRecovery) {

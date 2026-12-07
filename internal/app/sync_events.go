@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -98,8 +99,11 @@ func (a *App) addSyncEventHandler(ctx context.Context, opts SyncOptions, message
 		switch v := evt.(type) {
 		case *events.Message:
 			lastEvent.Store(nowUTC().UnixNano())
+			a.notePeerProtocolMessage(v)
 			if notif := historySyncNotificationFromMessage(v); notif != nil {
-				if notif.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND {
+				onDemand := notif.GetSyncType() == waE2E.HistorySyncType_ON_DEMAND
+				a.emitHistorySyncNotification(v, notif, !onDemand)
+				if onDemand {
 					return
 				}
 				a.downloadAndHandleHistorySync(ctx, opts, notif, messagesStored, lastEvent, enqueueMedia, limits)
@@ -707,6 +711,80 @@ func (a *App) downloadAndHandleHistorySync(ctx context.Context, opts SyncOptions
 	}
 }
 
+// emitHistorySyncNotification reports a history sync notification from the
+// phone as it arrives, before it is downloaded, including ON_DEMAND ones that
+// sync leaves to the backfill that asked for them (handled false).
+func (a *App) emitHistorySyncNotification(v *events.Message, notif *waE2E.HistorySyncNotification, handled bool) {
+	if !a.eventsEnabled() {
+		return
+	}
+	a.emitEvent("history_sync_notification", map[string]any{
+		"id":                           string(v.Info.ID),
+		"sender_device":                int(v.Info.Sender.Device),
+		"sync_type":                    notif.GetSyncType().String(),
+		"chunk_order":                  notif.GetChunkOrder(),
+		"progress":                     notif.GetProgress(),
+		"original_message_id":          notif.GetOriginalMessageID(),
+		"peer_data_request_session_id": notif.GetPeerDataRequestSessionID(),
+		"handled":                      handled,
+		"sent_at":                      v.Info.Timestamp.UTC().Format(time.RFC3339),
+	})
+}
+
+// notePeerProtocolMessage reports protocol messages the account's own devices
+// (above all the primary phone, device 0) send to this one: history sync
+// notifications, app state key shares and requests, and answers to peer data
+// operation requests. Only ids, types and key ids, never content.
+func (a *App) notePeerProtocolMessage(v *events.Message) {
+	if v == nil || v.Message == nil || !v.Info.IsFromMe || !a.eventsEnabled() {
+		return
+	}
+	pm := v.Message.GetProtocolMessage()
+	if pm == nil {
+		return
+	}
+	ownChat := v.Info.Chat.User == v.Info.Sender.User
+	if v.Info.Category != "peer" && !ownChat {
+		// A revoke, edit or setting the person made from the phone in a chat.
+		return
+	}
+	data := map[string]any{
+		"id":            string(v.Info.ID),
+		"sender_device": int(v.Info.Sender.Device),
+		"category":      v.Info.Category,
+		"type":          pm.GetType().String(),
+		"sent_at":       v.Info.Timestamp.UTC().Format(time.RFC3339),
+	}
+	if n := pm.GetHistorySyncNotification(); n != nil {
+		data["sync_type"] = n.GetSyncType().String()
+		data["chunk_order"] = n.GetChunkOrder()
+		data["progress"] = n.GetProgress()
+	}
+	if share := pm.GetAppStateSyncKeyShare(); share != nil {
+		ids := make([]string, 0, len(share.GetKeys()))
+		for _, k := range share.GetKeys() {
+			ids = append(ids, hex.EncodeToString(k.GetKeyID().GetKeyID()))
+		}
+		data["key_ids"] = ids
+	}
+	if req := pm.GetAppStateSyncKeyRequest(); req != nil {
+		ids := make([]string, 0, len(req.GetKeyIDs()))
+		for _, k := range req.GetKeyIDs() {
+			ids = append(ids, hex.EncodeToString(k.GetKeyID()))
+		}
+		data["key_ids"] = ids
+	}
+	if req := pm.GetPeerDataOperationRequestMessage(); req != nil {
+		data["peer_request_type"] = req.GetPeerDataOperationRequestType().String()
+	}
+	if resp := pm.GetPeerDataOperationRequestResponseMessage(); resp != nil {
+		data["peer_request_type"] = resp.GetPeerDataOperationRequestType().String()
+		data["stanza_id"] = resp.GetStanzaID()
+		data["results"] = len(resp.GetPeerDataOperationResult())
+	}
+	a.emitEvent("peer_protocol_message_received", data)
+}
+
 func historySyncNotificationFromMessage(v *events.Message) *waE2E.HistorySyncNotification {
 	if v == nil || v.Message == nil {
 		return nil
@@ -763,7 +841,12 @@ func (w *historyUnhandledPayloadWarnings) flush(a *App) {
 func (a *App) handleHistorySync(ctx context.Context, opts SyncOptions, v *events.HistorySync, messagesStored, lastEvent *atomic.Int64, enqueueMedia func(string, string), limits ...*syncStorageLimits) {
 	var unhandledWarnings historyUnhandledPayloadWarnings
 	defer unhandledWarnings.flush(a)
-	a.emitOrPrint("history_sync", map[string]any{"conversations": len(v.Data.Conversations)}, "\nProcessing history sync (%d conversations)...\n", len(v.Data.Conversations))
+	a.emitOrPrint("history_sync", map[string]any{
+		"conversations": len(v.Data.Conversations),
+		"sync_type":     v.Data.GetSyncType().String(),
+		"chunk_order":   v.Data.GetChunkOrder(),
+		"progress":      v.Data.GetProgress(),
+	}, "\nProcessing history sync (%d conversations)...\n", len(v.Data.Conversations))
 	a.storeHistoryCallLogRecords(ctx, v, lastEvent)
 	for _, conv := range v.Data.Conversations {
 		lastEvent.Store(nowUTC().UnixNano())

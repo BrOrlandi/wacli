@@ -11,6 +11,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
@@ -49,8 +50,20 @@ func (c *Client) init() (err error) {
 	// name whatsmeow stores while applying critical_unblock_low is recorded
 	// in application order (see ContactStoreJournal).
 	c.contactJournal = journalContactStore(deviceStore)
-	logger := newWhatsmeowLogger("Client", "ERROR", os.Stderr)
+	// WACLI_WHATSMEOW_LOG_LEVEL can raise whatsmeow's own lines to INFO for
+	// diagnostics; the node observer reports peer traffic at any level.
+	logger := newWhatsmeowLogger("Client", WhatsmeowLogLevel(), os.Stderr)
 	c.client = whatsmeow.NewClient(deviceStore, logger)
+	observed := c.client
+	logger.setNodeObserver(&nodeObserver{emit: EmitDiagnostic, own: func() (pn, lid types.JID) {
+		if st := observed.Store; st != nil {
+			if st.ID != nil {
+				pn = *st.ID
+			}
+			lid = st.LID
+		}
+		return pn, lid
+	}})
 	// FetchAppStateEvents fails closed without this: recovery snapshots must
 	// return every mutation so wacli can rebuild its own database.
 	c.client.EmitAppStateEventsOnFullSync = true
