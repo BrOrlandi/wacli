@@ -914,15 +914,14 @@ func TestChatStatePersistenceHandlerCoversOtherCollectionDuringWrite(t *testing.
 	}
 }
 
-func TestArchiveChatPNUsesFreshKeylessMessageRange(t *testing.T) {
+func TestArchiveChatPNUsesLatestMessageRange(t *testing.T) {
 	a := newTestApp(t)
 	f := newFakeWA()
 	a.wa = f
 
 	chat := types.JID{User: "456", Server: types.DefaultUserServer}
 	localMessageTS := time.Date(2024, 2, 1, 0, 0, 0, 0, time.UTC)
-	remoteReactionTS := localMessageTS.Add(time.Hour)
-	archiveTS := remoteReactionTS.Add(time.Hour)
+	archiveTS := localMessageTS.Add(2 * time.Hour)
 	previousNowUTC := nowUTC
 	nowUTC = func() time.Time { return archiveTS }
 	t.Cleanup(func() { nowUTC = previousNowUTC })
@@ -940,8 +939,6 @@ func TestArchiveChatPNUsesFreshKeylessMessageRange(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertMessage: %v", err)
 	}
-	// remoteReactionTS intentionally has no local row, matching a linked client
-	// that knows about a newer reaction than wacli's message store.
 
 	if err := a.ArchiveChat(context.Background(), chat, true); err != nil {
 		t.Fatalf("ArchiveChat: %v", err)
@@ -956,11 +953,11 @@ func TestArchiveChatPNUsesFreshKeylessMessageRange(t *testing.T) {
 	if calls[0].target != chat || !calls[0].archive {
 		t.Fatalf("archive call = %+v", calls[0])
 	}
-	if !calls[0].lastMsgTS.Equal(archiveTS) || !calls[0].lastMsgTS.After(remoteReactionTS) {
-		t.Fatalf("lastMsgTS = %s, want fresh range at %s", calls[0].lastMsgTS, archiveTS)
+	if !calls[0].lastMsgTS.Equal(localMessageTS) {
+		t.Fatalf("lastMsgTS = %s, want latest message ts %s", calls[0].lastMsgTS, localMessageTS)
 	}
-	if calls[0].lastMsgKey != nil {
-		t.Fatalf("lastMsgKey = %+v, want nil for incomplete local history", calls[0].lastMsgKey)
+	if calls[0].lastMsgKey == nil || calls[0].lastMsgKey.GetID() != "latest" || calls[0].lastMsgKey.GetRemoteJID() != chat.String() || !calls[0].lastMsgKey.GetFromMe() {
+		t.Fatalf("lastMsgKey = %+v, want latest message key", calls[0].lastMsgKey)
 	}
 	c, err := a.db.GetChat(chat.String())
 	if err != nil {
@@ -971,7 +968,7 @@ func TestArchiveChatPNUsesFreshKeylessMessageRange(t *testing.T) {
 	}
 }
 
-func TestArchiveChatLIDUsesFreshKeylessMessageRangeWithPNStore(t *testing.T) {
+func TestArchiveChatLIDUsesLatestMessageRangeWithPNStore(t *testing.T) {
 	a := newTestApp(t)
 	f := newFakeWA()
 	a.wa = f
@@ -1011,8 +1008,8 @@ func TestArchiveChatLIDUsesFreshKeylessMessageRangeWithPNStore(t *testing.T) {
 	if calls[0].target != lid {
 		t.Fatalf("archive target = %s, want requested LID %s", calls[0].target, lid)
 	}
-	if !calls[0].lastMsgTS.Equal(archiveTS) || calls[0].lastMsgKey != nil {
-		t.Fatalf("archive range = (%s, %+v), want (%s, nil)", calls[0].lastMsgTS, calls[0].lastMsgKey, archiveTS)
+	if !calls[0].lastMsgTS.Equal(localMessageTS) || calls[0].lastMsgKey == nil || calls[0].lastMsgKey.GetID() != "latest-pn" {
+		t.Fatalf("archive range = (%s, %+v), want (%s, latest-pn)", calls[0].lastMsgTS, calls[0].lastMsgKey, localMessageTS)
 	}
 	stored, err := a.db.GetChat(pn.String())
 	if err != nil {
@@ -1020,6 +1017,36 @@ func TestArchiveChatLIDUsesFreshKeylessMessageRangeWithPNStore(t *testing.T) {
 	}
 	if !stored.Archived {
 		t.Fatalf("expected canonical PN chat to be archived, got %+v", stored)
+	}
+}
+
+func TestArchiveChatFallsBackToFreshRangeWithoutLocalMessages(t *testing.T) {
+	a := newTestApp(t)
+	f := newFakeWA()
+	a.wa = f
+
+	chat := types.JID{User: "456", Server: types.DefaultUserServer}
+	archiveTS := time.Date(2024, 2, 1, 2, 0, 0, 0, time.UTC)
+	previousNowUTC := nowUTC
+	nowUTC = func() time.Time { return archiveTS }
+	t.Cleanup(func() { nowUTC = previousNowUTC })
+
+	if err := a.db.UpsertChat(chat.String(), "dm", "Bob", time.Time{}); err != nil {
+		t.Fatalf("UpsertChat: %v", err)
+	}
+
+	if err := a.ArchiveChat(context.Background(), chat, true); err != nil {
+		t.Fatalf("ArchiveChat: %v", err)
+	}
+
+	f.mu.Lock()
+	calls := append([]fakeArchiveCall(nil), f.archiveCalls...)
+	f.mu.Unlock()
+	if len(calls) != 1 {
+		t.Fatalf("archive calls = %d", len(calls))
+	}
+	if !calls[0].lastMsgTS.Equal(archiveTS) || calls[0].lastMsgKey != nil {
+		t.Fatalf("archive range = (%s, %+v), want (%s, nil)", calls[0].lastMsgTS, calls[0].lastMsgKey, archiveTS)
 	}
 }
 

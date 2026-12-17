@@ -3,11 +3,14 @@ package wa
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 )
 
 func (c *Client) SendAppState(ctx context.Context, patch appstate.PatchInfo) error {
@@ -52,7 +55,47 @@ func (c *Client) SendAppStatePatch(ctx context.Context, patch appstate.PatchInfo
 }
 
 func (c *Client) ArchiveChat(ctx context.Context, target types.JID, archive bool, lastMsgTS time.Time, lastMsgKey *waCommon.MessageKey, beforeApply func()) ([]any, error) {
+	c.mu.Lock()
+	cli := c.client
+	c.mu.Unlock()
+	target = rewriteAppStateChatJIDForLID(ctx, cli, target, resolvePNToLID)
+	lastMsgKey = alignMessageKeyForTarget(ctx, cli, target, lastMsgKey, resolvePNToLID)
 	return c.sendAppStateWithBoundary(ctx, appstate.BuildArchive(target, archive, lastMsgTS, lastMsgKey), beforeApply)
+}
+
+func rewriteAppStateChatJIDForLID(ctx context.Context, cli *whatsmeow.Client, target types.JID, resolve pollVoteLIDResolver) types.JID {
+	if cli == nil || cli.Store == nil || cli.Store.LIDMigrationTimestamp <= 0 || resolve == nil {
+		return target
+	}
+	if target.Server == types.DefaultUserServer {
+		return resolve(ctx, cli, target)
+	}
+	return target
+}
+
+func alignMessageKeyForTarget(ctx context.Context, cli *whatsmeow.Client, target types.JID, key *waCommon.MessageKey, resolve pollVoteLIDResolver) *waCommon.MessageKey {
+	if key == nil {
+		return nil
+	}
+	aligned, ok := proto.Clone(key).(*waCommon.MessageKey)
+	if !ok || aligned == nil {
+		return nil
+	}
+	if !target.IsEmpty() {
+		aligned.RemoteJID = proto.String(target.String())
+	}
+	if target.Server != types.GroupServer {
+		aligned.Participant = nil
+		return aligned
+	}
+	if cli != nil && cli.Store != nil && cli.Store.LIDMigrationTimestamp > 0 && resolve != nil {
+		if raw := strings.TrimSpace(aligned.GetParticipant()); raw != "" {
+			if pjid, err := types.ParseJID(raw); err == nil && pjid.Server == types.DefaultUserServer {
+				aligned.Participant = proto.String(resolve(ctx, cli, pjid).String())
+			}
+		}
+	}
+	return aligned
 }
 
 func (c *Client) PinChat(ctx context.Context, target types.JID, pin bool, beforeApply func()) ([]any, error) {

@@ -71,7 +71,11 @@ func (a *App) ArchiveChat(ctx context.Context, jid types.JID, archive bool) erro
 		return err
 	}
 	archiveTime := nowUTC()
-	postSendEvents, err := a.wa.ArchiveChat(ctx, jid, archive, archiveTime, nil, func() { pending.reserve(a) })
+	lastTS, lastKey := a.latestMessageRange(chatJID)
+	if lastKey == nil {
+		lastTS = archiveTime
+	}
+	postSendEvents, err := a.wa.ArchiveChat(ctx, jid, archive, lastTS, lastKey, func() { pending.reserve(a) })
 	if err != nil {
 		return errors.Join(err, a.failLocalAppStateWrite(ctx, &pending, postSendEvents))
 	}
